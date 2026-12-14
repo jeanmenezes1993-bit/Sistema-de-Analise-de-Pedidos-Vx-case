@@ -284,7 +284,10 @@
     .sem-ponto-in .sem-nome{white-space:nowrap;}
     .sem-in{width:100%;font-size:13px;padding:5px 7px;border-radius:var(--radius-sm);border:1px solid var(--border-md);background:var(--bg-primary);color:var(--text-primary);text-align:center;}
     .sem-in:focus{outline:none;border-color:var(--green);box-shadow:0 0 0 2px rgba(29,158,117,.15);}
-    .sem-acoes{width:118px;text-align:center;white-space:nowrap;}
+    .sem-excluidos{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:10px 12px;border-top:1px solid var(--border);}
+    .sem-excl-lbl{font-size:11px;font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.05em;margin-right:2px;}
+    .sem-excl-chip{font-family:inherit;font-size:12px;padding:4px 10px;border-radius:20px;border:1px solid var(--border-md);background:var(--bg-secondary);color:var(--text-secondary);cursor:pointer;}
+    .sem-acoes{width:152px;text-align:center;white-space:nowrap;}
     .sem-fin{text-align:center;white-space:nowrap;}
     .sem-fin-lbl{display:inline-flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;font-size:11px;color:var(--text-secondary);}
     .sem-fin-lbl input{width:24px;height:24px;margin:0;cursor:pointer;accent-color:var(--green);}
@@ -940,7 +943,7 @@
         <div class="sem-sheet-date">Data: <input type="text" class="sem-data-in" id="sem-data-input" inputmode="numeric" maxlength="10" placeholder="dd/mm/aaaa" autocomplete="off" title="Digite a data (dd/mm/aaaa) e tecle Enter" onfocus="this.select()" onchange="irParaDataSemana(this.value)" onkeydown="if(event.key==='Enter')this.blur()"></div>
         <div class="sem-wrap">
           <table class="sem-table">
-            <thead><tr><th style="width:34%;">Ponto de venda</th><th style="width:12%;">Quantidade</th><th style="width:14%;">Horário inicial</th><th>Funcionário</th><th style="width:84px;">Finalizado</th><th style="width:118px;"></th></tr></thead>
+            <thead><tr><th style="width:34%;">Ponto de venda</th><th style="width:12%;">Quantidade</th><th style="width:14%;">Horário inicial</th><th>Funcionário</th><th style="width:84px;">Finalizado</th><th style="width:152px;"></th></tr></thead>
             <tbody id="sem-body"></tbody>
           </table>
         </div>
@@ -948,6 +951,7 @@
           <button onclick="adicionarPontoSemana()"><i class="ti ti-plus"></i> Adicionar outro ponto</button>
           <span class="sem-dica">Cadastre só com a quantidade no <b>✓</b> (ou tecle Enter). Depois informe o funcionário e o horário e valide no botão laranja.</span>
         </div>
+        <div class="sem-excluidos" id="sem-excluidos" style="display:none;"></div>
         <div class="sem-export" id="sem-export">
           <span class="sem-export-lbl">Folha do dia</span>
           <button class="btn-export pdf" onclick="semExportar('dia','pdf')" title="Baixar a folha deste dia em PDF"><i class="ti ti-file-type-pdf"></i> PDF</button>
@@ -2646,7 +2650,64 @@ function listaPdvs(dia){
     const k=String(n).trim().toLowerCase();
     if(k&&!vistos.has(k)){vistos.add(k);extras.push(String(n).trim());}
   });
-  return base.concat(extras);
+  // ponto excluído da lista deste dia só continua aparecendo se tiver pedido lançado na data (nada é apagado)
+  const fora=pdvsExcluidos[d];
+  if(!fora||!fora.size)return base.concat(extras);
+  const dt=semanaIni?isoLocal(diasDaSemana()[d]):'';
+  const comPedido=new Set(allSemana.filter(p=>p.data===dt).map(p=>(p.pdv||'').trim().toLowerCase()));
+  return base.concat(extras).filter(n=>{const k=n.toLowerCase();return !fora.has(k)||comPedido.has(k);});
+}
+
+/* ── PONTOS EXCLUÍDOS (por dia da semana; tabela pdv_excluidos) ── */
+let pdvsExcluidos=[0,1,2,3,4,5].map(()=>new Map()); // chave em minúsculas → nome
+async function carregarPdvsExcluidos(){
+  try{
+    const{data,error}=await sb.from('pdv_excluidos').select('dia,chave,nome');
+    if(error||!data)return; // tabela ainda não criada: nenhum ponto é ocultado
+    const novo=[0,1,2,3,4,5].map(()=>new Map());
+    data.forEach(x=>{if(novo[x.dia])novo[x.dia].set(x.chave,x.nome);});
+    pdvsExcluidos=novo;
+  }catch(e){console.error('Erro ao carregar pontos excluídos:',e);}
+}
+function semErroExcluidos(e){
+  const msg=(e&&(e.message||e.details))||'Erro ao salvar';
+  semMsg('err',/pdv_excluidos|PGRST205|42P01/i.test(msg+' '+((e&&e.code)||''))
+    ?'Falta criar a tabela pdv_excluidos no Supabase. Rode o SQL de instalação e tente de novo.'
+    :'Erro: '+msg);
+}
+async function semExcluirPonto(i){
+  const l=semLinhas[i];if(!l||l.novo)return;
+  const dia=semDia,chave=l.pdv.toLowerCase();
+  const temPedido=semLinhas.some(x=>x.rec&&x.pdv.toLowerCase()===chave);
+  if(!confirm(`Excluir o ponto de venda "${l.pdv}" da lista de ${DIAS_LONGO[dia]}?\n\nEle deixa de aparecer nas folhas desse dia. Pedidos já lançados não são apagados.`
+    +(temPedido?'\nComo há pedido lançado nesta data, a linha continua aparecendo nela.':'')))return;
+  try{
+    const{error}=await sb.from('pdv_excluidos').insert({dia,chave,nome:l.pdv,excluido_por:USUARIO_EMAIL||null});
+    if(error&&error.code!=='23505')throw error; // 23505: já estava excluído
+    await registrarLog('excluiu ponto de venda',`${l.pdv} — ${DIAS_LONGO[dia]}`,USUARIO_EMAIL);
+    semMsg('ok',`${l.pdv}: ponto excluído da lista de ${DIAS_LONGO[dia]}.`);
+    await carregarSemana(true);
+  }catch(e){semErroExcluidos(e);}
+}
+async function semRestaurarPonto(chave,dia){
+  const d=dia==null?semDia:dia,nome=pdvsExcluidos[d].get(chave);
+  if(nome===undefined)return;
+  try{
+    const{error}=await sb.from('pdv_excluidos').delete().eq('dia',d).eq('chave',chave);
+    if(error)throw error;
+    await registrarLog('restaurou ponto de venda',`${nome} — ${DIAS_LONGO[d]}`,USUARIO_EMAIL);
+    if(!(PDVS_POR_DIA[d]||[]).some(n=>n.toLowerCase()===chave))extrasPdv[d].add(nome);
+    semMsg('ok',`${nome}: ponto restaurado.`);
+    await carregarSemana(true);
+  }catch(e){semErroExcluidos(e);}
+}
+function renderPdvsExcluidos(){
+  const box=document.getElementById('sem-excluidos');if(!box)return;
+  const lista=[...pdvsExcluidos[semDia]].sort((a,b)=>a[1].localeCompare(b[1],'pt-BR'));
+  if(!lista.length){box.style.display='none';box.innerHTML='';return;}
+  box.style.display='flex';
+  box.innerHTML=`<span class="sem-excl-lbl">Pontos excluídos (${lista.length})</span>`
+    +lista.map(([k,n])=>`<button type="button" class="sem-excl-chip" data-k="${escSem(k)}" onclick="semRestaurarPonto(this.dataset.k)" title="Voltar este ponto para a lista">${escSem(n)} <i class="ti ti-arrow-back-up"></i></button>`).join('');
 }
 // índice do dia (0 = segunda ... 5 = sábado) de uma data AAAA-MM-DD; -1 se não for segunda a sábado
 function diaIndiceDaData(iso){
@@ -2855,9 +2916,11 @@ async function carregarSemana(forcar){
         if(JSON.stringify(extrasPdv.map(s=>[...s].sort()))!==antes&&!semFocoNaFolha()&&semDirty.size===0)renderSemana();
       });
     }
+    await carregarPdvsExcluidos();
+    if(meu!==semanaReq)return;
     const novo=data||[];
     novo.forEach(p=>lembrarPdv(p.pdv,p.data));
-    const hash=ini+'|'+JSON.stringify(novo)+'|'+JSON.stringify(colabsAtivosSemana())+'|'+JSON.stringify(listaPdvs());
+    const hash=ini+'|'+JSON.stringify(novo)+'|'+JSON.stringify(colabsAtivosSemana())+'|'+JSON.stringify(listaPdvs())+'|'+JSON.stringify(pdvsExcluidos.map(m=>[...m.keys()].sort()));
     if(!forcar&&hash===semanaHash)return;
     if(!forcar&&semFocoNaFolha())return; // não interrompe quem está digitando
     semanaHash=hash;
@@ -2934,7 +2997,7 @@ function renderSemana(){
       <td><input class="sem-in" id="sem-h-${i}" type="time" value="${r?escSem((r.hora_inicial||'').slice(0,5)):''}" oninput="semSujo(${i},true)" onkeydown="semTecla(event,${i})"${bloqH}></td>
       <td><select class="sem-in" id="sem-f1-${i}" style="text-align:left;" onchange="semFuncionarioMudou(${i})"${bloqF}>${semOpcoesColab(ativos,f1)}</select>${pend?'<div class="sem-pend-txt">Aguardando '+falt.join(' e ')+'</div>':''}</td>
       <td class="sem-fin">${r?`<label class="sem-fin-lbl" title="${r.finalizado?'Pedido finalizado. Desmarque para reabrir':'Marque quando finalizar o pedido'}"><input type="checkbox" id="sem-fin-${i}"${r.finalizado?' checked':''} onchange="semFinalizar(${i})"><span>${r.finalizado?semHoraFinal(r):''}</span></label>`:''}</td>
-      <td class="sem-acoes"><div class="sem-btns"><button class="sem-ok${pend?' seg':''}" id="sem-b-${i}" onclick="salvarLinhaSemana(${i})" title="${pend?'Validar '+falt.join(' e '):'Salvar linha'}"${bloqOk}><i class="ti ${pend?'ti-clock-check':'ti-check'}"></i></button><button class="btn-edit" id="sem-e-${i}" onclick="editarLinhaSemana(${i})" title="${l.novo?'':(r?'Editar linha':'Editar o nome do ponto')}"${l.novo?' style="visibility:hidden;"':''}><i class="ti ti-pencil"></i></button><button class="btn-del" onclick="limparLinhaSemana(${i})" title="${r?'Limpar linha (exclui o registro)':'Limpar campos'}"><i class="ti ti-trash"></i></button></div></td>
+      <td class="sem-acoes"><div class="sem-btns"><button class="sem-ok${pend?' seg':''}" id="sem-b-${i}" onclick="salvarLinhaSemana(${i})" title="${pend?'Validar '+falt.join(' e '):'Salvar linha'}"${bloqOk}><i class="ti ${pend?'ti-clock-check':'ti-check'}"></i></button><button class="btn-edit" id="sem-e-${i}" onclick="editarLinhaSemana(${i})" title="${l.novo?'':(r?'Editar linha':'Editar o nome do ponto')}"${l.novo?' style="visibility:hidden;"':''}><i class="ti ti-pencil"></i></button><button class="btn-del" onclick="limparLinhaSemana(${i})" title="${r?'Limpar linha (exclui o registro)':'Limpar campos'}"><i class="ti ti-trash"></i></button><button class="btn-del sem-btn-excl" onclick="semExcluirPonto(${i})" title="Excluir ponto de venda da lista"${l.novo?' style="visibility:hidden;"':''}><i class="ti ti-circle-minus"></i></button></div></td>
     </tr>`;
   }).join('');
 
@@ -2948,6 +3011,7 @@ function renderSemana(){
     semSetSelect('sem-f1-'+i,g.f1);
     if(semPendente(l)&&!g.lib)semSujo(i,true);else semSujo(i); // pendente com só o horário digitado continua com o resto travado
   });
+  renderPdvsExcluidos();
   renderHistoricoSemanas();
 }
 
@@ -3051,6 +3115,8 @@ async function salvarLinhaSemana(i){
     const acao=exigeValidar?'validou funcionário e horário do pedido da semana':(l.rec?'editou pedido da semana':'cadastrou pedido da semana');
     await registrarLog(acao,`${pdv} — ${colab||'sem funcionário'} — ${qtd} itens — ${hora||'sem horário'} — ${fmtDiaMes(diasDaSemana()[semDia])}`,USUARIO_EMAIL);
     lembrarPdv(pdv,iso);
+    // ponto excluído que foi cadastrado de novo volta para a lista
+    if(editaPonto&&pdvsExcluidos[semDia].has(pdv.toLowerCase()))await sb.from('pdv_excluidos').delete().eq('dia',semDia).eq('chave',pdv.toLowerCase());
     semDirty.delete(i);
     if(l.novo)semLinhaNova=false;
     semMsg('ok',exigeValidar?`${pdv}: validado!`:(faltam?`${pdv}: cadastrado. Falta informar ${faltam}.`:`${pdv}: salvo!`));
@@ -3340,7 +3406,7 @@ function semExportar(escopo,tipo){
    Celular/tablet (atalho na tela inicial) guardam a página antiga na memória. Aqui o sistema confere se há
    versão nova: ao abrir, recarrega sozinho; ao voltar para o app, recarrega se estiver na folha da semana
    sem nada em preenchimento; nos demais casos mostra o aviso "Atualizar". */
-const APP_VERSAO='202611131117';
+const APP_VERSAO='202612141002';
 let appVersaoNova=null;
 function atualizarAgora(){
   const base=location.href.split('#')[0].split('?')[0];
