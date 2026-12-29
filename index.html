@@ -1060,6 +1060,7 @@ function popularSelectDirecColab(){
 
 async function carregarDados(){
   try{
+    if(!(await sessaoAtiva())){if(APP_LOGADO)setDot('err');return;}
     const [rPed,rCol,rLog]=await Promise.all([
       sb.from('pedidos').select('*').order('criado_em',{ascending:false}),
       sb.from('colaboradores').select('*').order('nome',{ascending:true}),
@@ -1615,6 +1616,43 @@ window.buildAnaliseMesOptions=buildAnaliseMesOptions;
 
 
 /* ── AUTH SUPABASE ── */
+/* ── LOGIN PERDIDO ──
+   Se o aparelho perde o login, o Supabase passa a tratar o sistema como visitante: as leituras voltam vazias e as
+   gravações são recusadas, mas a tela continuava aberta. Aqui o sistema percebe e volta para a tela de entrada.
+   O que estava digitado na folha continua na tela depois de entrar de novo. */
+let APP_LOGADO=false;
+const SEM_CONEXAO='Sem conexão com o servidor. Nada foi salvo; tente de novo em instantes.';
+const CHAVE_SESSAO='sb-'+new URL(SUPABASE_URL).hostname.split('.')[0]+'-auth-token';
+async function sessaoAtiva(){
+  const{data:{session},error}=await sb.auth.getSession();
+  if(session)return true;
+  if(!error)sessaoPerdida('sem sessão'); // com erro é falha de rede ao renovar: o login continua guardado
+  return false;
+}
+function sessaoPerdida(motivo){
+  if(!APP_LOGADO)return;
+  APP_LOGADO=false;
+  // anota o que aconteceu no aparelho; vai para o log no próximo login, para descobrir por que o login caiu
+  try{localStorage.setItem('sap-login-perdido',`${new Date().toLocaleString('pt-BR')} — ${motivo} — login guardado no aparelho: ${localStorage.getItem(CHAVE_SESSAO)?'sim':'não'} — atalho na tela inicial: ${navigator.standalone?'sim':'não'}`);}catch(e){}
+  document.getElementById('login-screen').classList.add('active');
+  document.getElementById('app-screen').style.display='none';
+  document.getElementById('login-error-txt').textContent='Seu login caiu neste aparelho. Entre novamente para continuar.';
+  document.getElementById('login-error').style.display='flex';
+}
+sb.auth.onAuthStateChange(evento=>{if(evento==='SIGNED_OUT')sessaoPerdida('sessão encerrada');});
+async function podeGravar(){
+  if(await sessaoAtiva())return true;
+  if(APP_LOGADO)semMsg('err',SEM_CONEXAO);
+  return false;
+}
+// mensagem para erros do banco na folha da semana
+function semTextoErro(e){
+  const codigo=(e&&e.code)||'';
+  if(codigo==='PGRST205'||codigo==='42P01')return 'A tabela pedidos_semana ainda não existe no Supabase.';
+  if(codigo==='42501')return 'O banco recusou a gravação por falta de login. Toque em "Clique para sair" e entre novamente.';
+  return (e&&(e.message||e.details))||'Erro desconhecido';
+}
+
 async function verificarSessao(){
   const{data:{session}}=await sb.auth.getSession();
   if(session){
@@ -1634,6 +1672,12 @@ function mostrarApp(user){
   document.getElementById('app-screen').style.display='flex';
   const email=user?.email||'';
   USUARIO_EMAIL=email;
+  APP_LOGADO=true;
+  document.getElementById('login-error').style.display='none';
+  try{
+    const perdido=localStorage.getItem('sap-login-perdido');
+    if(perdido){localStorage.removeItem('sap-login-perdido');registrarLog('login caiu no aparelho',perdido,email);}
+  }catch(e){}
   document.querySelector('.user-name').textContent=email;
   document.querySelector('.user-av').textContent=email.substring(0,2).toUpperCase();
 
@@ -1692,6 +1736,7 @@ async function fazerLogin(){
 
 async function fazerLogout(){
   if(!confirm('Deseja sair do sistema?'))return;
+  APP_LOGADO=false; // saída pedida pelo usuário: sem aviso de login caído
   await sb.auth.signOut();
   document.getElementById('login-screen').classList.add('active');
   document.getElementById('app-screen').style.display='none';
@@ -2673,9 +2718,10 @@ async function carregarPdvsExcluidos(){
 }
 function semErroExcluidos(e){
   const msg=(e&&(e.message||e.details))||'Erro ao salvar';
-  semMsg('err',/pdv_excluidos|PGRST205|42P01/i.test(msg+' '+((e&&e.code)||''))
+  const codigo=(e&&e.code)||'';
+  semMsg('err',codigo==='PGRST205'||codigo==='42P01'
     ?'Falta criar a tabela pdv_excluidos no Supabase. Rode o SQL de instalação e tente de novo.'
-    :'Erro: '+msg);
+    :(codigo==='42501'?semTextoErro(e):'Erro: '+msg));
 }
 async function semExcluirPonto(i){
   const l=semLinhas[i];if(!l||l.novo)return;
@@ -2683,6 +2729,7 @@ async function semExcluirPonto(i){
   const temPedido=semLinhas.some(x=>x.rec&&x.pdv.toLowerCase()===chave);
   if(!confirm(`Excluir o ponto de venda "${l.pdv}" da lista de ${DIAS_LONGO[dia]}?\n\nEle deixa de aparecer nas folhas desse dia. Pedidos já lançados não são apagados.`
     +(temPedido?'\nComo há pedido lançado nesta data, a linha continua aparecendo nela.':'')))return;
+  if(!(await podeGravar()))return;
   try{
     const{error}=await sb.from('pdv_excluidos').insert({dia,chave,nome:l.pdv,excluido_por:USUARIO_EMAIL||null});
     if(error&&error.code!=='23505')throw error; // 23505: já estava excluído
@@ -2694,6 +2741,7 @@ async function semExcluirPonto(i){
 async function semRestaurarPonto(chave,dia){
   const d=dia==null?semDia:dia,nome=pdvsExcluidos[d].get(chave);
   if(nome===undefined)return;
+  if(!(await podeGravar()))return;
   try{
     const{error}=await sb.from('pdv_excluidos').delete().eq('dia',d).eq('chave',chave);
     if(error)throw error;
@@ -2898,6 +2946,7 @@ async function carregarSemana(forcar){
   const aviso=document.getElementById('sem-aviso');
   const meu=++semanaReq;
   try{
+    if(!(await sessaoAtiva())){if(forcar&&APP_LOGADO)semMsg('err','Sem conexão com o servidor. Tente de novo em instantes.');return;}
     const{data,error}=await sb.from('pedidos_semana').select('*').gte('data',ini).lte('data',fim).order('hora_inicial',{ascending:true});
     if(error)throw error;
     if(meu!==semanaReq)return;
@@ -2932,11 +2981,7 @@ async function carregarSemana(forcar){
   }catch(e){
     if(meu!==semanaReq)return;
     console.error('Erro ao carregar pedidos da semana:',e);
-    const msg=(e&&(e.message||e.details))||'Erro desconhecido';
-    const semTabela=/pedidos_semana|PGRST205|42P01/i.test(msg+' '+((e&&e.code)||''));
-    aviso.innerHTML=semTabela
-      ?'<i class="ti ti-alert-circle"></i> A tabela <b>pedidos_semana</b> ainda não existe no Supabase. Crie-a com o SQL de instalação e recarregue a página.'
-      :'<i class="ti ti-alert-circle"></i> '+escSem('Erro ao carregar: '+msg);
+    aviso.innerHTML='<i class="ti ti-alert-circle"></i> '+escSem('Erro ao carregar: '+semTextoErro(e));
     aviso.style.display='flex';
     document.getElementById('sem-body').innerHTML='';
   }
@@ -3103,6 +3148,7 @@ async function salvarLinhaSemana(i){
   }
   // nome digitado: reaproveita a grafia de um ponto já existente; senão grava em maiúsculas, como na folha
   const pdv=editaPonto?(listaPdvs().find(n=>n.toLowerCase()===nomeDigitado.toLowerCase())||nomeDigitado.toUpperCase()):l.pdv;
+  if(!(await podeGravar()))return;
   const btn=document.getElementById('sem-b-'+i);
   if(btn)btn.disabled=true;
   try{
@@ -3129,7 +3175,7 @@ async function salvarLinhaSemana(i){
     const exigeCampo=e&&(e.code==='23502'||/null value/i.test(msg))&&(col==='colab'||col==='hora_inicial');
     semMsg('err',exigeCampo
       ?`O banco ainda exige ${col==='colab'?'o funcionário':'o horário'}. Rode no Supabase: alter table public.pedidos_semana alter column ${col} drop not null;`
-      :(/pedidos_semana|PGRST205|42P01/i.test(msg)?'A tabela pedidos_semana ainda não existe no Supabase.':msg));
+      :semTextoErro(e));
     if(btn)btn.disabled=false;
   }
 }
@@ -3144,6 +3190,7 @@ async function semFinalizar(i){
   if(!l||!l.rec||!cb)return;
   const marcar=cb.checked;
   if(!marcar&&!confirm(`Reabrir o pedido de ${l.pdv}? A finalização será desmarcada.`)){cb.checked=true;return;}
+  if(!(await podeGravar())){cb.checked=!marcar;return;}
   cb.disabled=true;
   try{
     const{error}=await sb.from('pedidos_semana').update({finalizado:marcar,finalizado_em:marcar?new Date().toISOString():null}).eq('id',l.rec.id);
@@ -3170,6 +3217,7 @@ function semFuncionarioMudou(i){
 async function salvarFuncionarioSemana(i){
   const l=semLinhas[i];if(!l||!l.rec)return;
   const colab=semVal('sem-f1-'+i);if(!colab)return;
+  if(!(await podeGravar())){semSujo(i,true);return;}
   const sel=document.getElementById('sem-f1-'+i);if(sel)sel.disabled=true;
   try{
     const{error}=await sb.from('pedidos_semana').update({colab}).eq('id',l.rec.id);
@@ -3193,6 +3241,7 @@ async function limparLinhaSemana(i){
     return;
   }
   if(!confirm(`Limpar a linha de ${l.pdv}? O registro será excluído.`))return;
+  if(!(await podeGravar()))return;
   try{
     const{error}=await sb.from('pedidos_semana').delete().eq('id',l.rec.id);
     if(error)throw error;
@@ -3408,7 +3457,7 @@ function semExportar(escopo,tipo){
    Celular/tablet (atalho na tela inicial) guardam a página antiga na memória. Aqui o sistema confere se há
    versão nova: ao abrir, recarrega sozinho; ao voltar para o app, recarrega se estiver na folha da semana
    sem nada em preenchimento; nos demais casos mostra o aviso "Atualizar". */
-const APP_VERSAO='202612231206';
+const APP_VERSAO='202612291159';
 let appVersaoNova=null;
 function atualizarAgora(){
   const base=location.href.split('#')[0].split('?')[0];
